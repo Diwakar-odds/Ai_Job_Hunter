@@ -21,3 +21,22 @@ config.yaml
 
 # Auto-generated dashboard data
 dashboard/data.js
+
+
+# Automatically added by cleanup
+node_modules/
+.venv/
+venv/
+__pycache__/
+.pytest_cache/
+dist/
+build/
+.cache/
+.next/
+.nuxt/
+.angular/
+.expo/
+coverage/
+*.log
+.DS_Store
+Thumbs.db
