@@ -65,6 +65,29 @@ class JobDatabase:
                         new_jobs INTEGER
                     )
                 ''')
+                cursor.execute('''
+                    CREATE TABLE IF NOT EXISTS users (
+                        chat_id TEXT PRIMARY KEY,
+                        name TEXT,
+                        branch TEXT,
+                        year TEXT,
+                        skills TEXT,
+                        job_type TEXT,
+                        industries TEXT,
+                        locations TEXT,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                ''')
+                cursor.execute('''
+                    CREATE TABLE IF NOT EXISTS user_jobs (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        chat_id TEXT,
+                        job_url TEXT,
+                        status TEXT DEFAULT 'saved',
+                        applied_date TEXT DEFAULT CURRENT_TIMESTAMP,
+                        FOREIGN KEY (chat_id) REFERENCES users(chat_id)
+                    )
+                ''')
                 conn.commit()
                 logger.info('Database tables initialized.')
         except sqlite3.Error as e:
@@ -91,16 +114,16 @@ class JobDatabase:
                                      posted_date)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ''', (
-                    job_data.get('title', ''),
-                    job_data.get('company', ''),
-                    job_data.get('location', ''),
-                    job_data.get('url', ''),
-                    job_data.get('description', ''),
-                    job_data.get('source', ''),
-                    job_data.get('tags', ''),
-                    job_data.get('match_score', 0.0),
-                    job_data.get('skills_matched', ''),
-                    job_data.get('posted_date', ''),
+                    str(job_data.get('title', '')),
+                    str(job_data.get('company', '')),
+                    str(job_data.get('location', '')),
+                    str(job_data.get('url', '')),
+                    str(job_data.get('description', '')),
+                    str(job_data.get('source', '')),
+                    json.dumps(job_data.get('tags', '')) if isinstance(job_data.get('tags'), list) else str(job_data.get('tags', '')),
+                    float(job_data.get('match_score', 0.0)),
+                    json.dumps(job_data.get('skills_matched', '')) if isinstance(job_data.get('skills_matched'), list) else str(job_data.get('skills_matched', '')),
+                    str(job_data.get('posted_date', '')),
                 ))
                 conn.commit()
                 return True
@@ -247,3 +270,116 @@ class JobDatabase:
         except Exception as e:
             logger.error(f'Failed to export dashboard data: {e}')
             return '[]'
+
+    # --- User Management ---
+    def save_user(self, user_data: dict) -> bool:
+        try:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute('''
+                    INSERT INTO users (chat_id, name, branch, year, skills, job_type, industries, locations)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(chat_id) DO UPDATE SET
+                        name=excluded.name,
+                        branch=excluded.branch,
+                        year=excluded.year,
+                        skills=excluded.skills,
+                        job_type=excluded.job_type,
+                        industries=excluded.industries,
+                        locations=excluded.locations
+                ''', (
+                    str(user_data.get('chat_id', '')),
+                    user_data.get('name', ''),
+                    user_data.get('branch', ''),
+                    user_data.get('year', ''),
+                    json.dumps(user_data.get('skills', [])),
+                    user_data.get('job_type', ''),
+                    json.dumps(user_data.get('industries', [])),
+                    json.dumps(user_data.get('locations', []))
+                ))
+                conn.commit()
+                return True
+        except sqlite3.Error as e:
+            logger.error(f"Failed to save user: {e}")
+            return False
+
+    def get_user(self, chat_id: str) -> Optional[dict]:
+        try:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute("SELECT * FROM users WHERE chat_id = ?", (str(chat_id),))
+                row = cursor.fetchone()
+                if not row:
+                    return None
+                user = dict(row)
+                # Parse JSON fields
+                for field in ['skills', 'industries', 'locations']:
+                    if user.get(field):
+                        try:
+                            user[field] = json.loads(user[field])
+                        except:
+                            user[field] = []
+                return user
+        except sqlite3.Error as e:
+            logger.error(f"Failed to get user: {e}")
+            return None
+            
+    def get_all_users(self) -> list:
+        try:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute("SELECT * FROM users")
+                users = []
+                for row in cursor.fetchall():
+                    u = dict(row)
+                    for field in ['skills', 'industries', 'locations']:
+                        if u.get(field):
+                            try:
+                                u[field] = json.loads(u[field])
+                            except:
+                                u[field] = []
+                    users.append(u)
+                return users
+        except sqlite3.Error as e:
+            logger.error(f"Failed to get all users: {e}")
+            return []
+
+    def delete_user(self, chat_id: str) -> bool:
+        try:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute("DELETE FROM user_jobs WHERE chat_id = ?", (str(chat_id),))
+                cursor.execute("DELETE FROM users WHERE chat_id = ?", (str(chat_id),))
+                conn.commit()
+                return True
+        except sqlite3.Error as e:
+            logger.error(f"Failed to delete user: {e}")
+            return False
+
+    # --- User Job Tracking ---
+    def track_job(self, chat_id: str, job_url: str, status: str = 'applied') -> bool:
+        try:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute("SELECT id FROM user_jobs WHERE chat_id = ? AND job_url = ?", (str(chat_id), job_url))
+                if cursor.fetchone():
+                    cursor.execute("UPDATE user_jobs SET status = ? WHERE chat_id = ? AND job_url = ?", (status, str(chat_id), job_url))
+                else:
+                    cursor.execute("INSERT INTO user_jobs (chat_id, job_url, status) VALUES (?, ?, ?)", (str(chat_id), job_url, status))
+                conn.commit()
+                return True
+        except sqlite3.Error as e:
+            logger.error(f"Failed to track job: {e}")
+            return False
+
+    def get_user_tracked_jobs(self, chat_id: str) -> dict:
+        try:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute("SELECT status, COUNT(*) FROM user_jobs WHERE chat_id = ? GROUP BY status", (str(chat_id),))
+                stats = {row[0]: row[1] for row in cursor.fetchall()}
+                return stats
+        except sqlite3.Error as e:
+            logger.error(f"Failed to get user tracked jobs: {e}")
+            return {}
+

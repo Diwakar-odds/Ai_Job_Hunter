@@ -20,6 +20,7 @@ class JobMatcher:
         skills: list,
         keywords: list,
         location_preferences: Optional[list] = None,
+        job_type: str = "entry",
     ) -> None:
         """Initialize the matcher with user skills and search keywords.
 
@@ -33,20 +34,19 @@ class JobMatcher:
         self.location_preferences = [
             loc.lower() for loc in (location_preferences or [])
         ]
+        self.job_type = job_type.lower()
 
         # Pre-compile regex patterns for each skill (word-boundary matching)
         self._skill_patterns: list[tuple[str, re.Pattern]] = []
         for skill in self.skills:
             # Escape special regex characters in skill names (e.g. "C++", "React.js")
-            escaped = re.escape(skill)
-            pattern = re.compile(rf'\b{escaped}\b', re.IGNORECASE)
+            pattern = re.compile(rf'\b{re.escape(skill)}\b', re.IGNORECASE)
             self._skill_patterns.append((skill, pattern))
 
-        # Pre-compile keyword patterns
+        # Pre-compile regex patterns for each keyword
         self._keyword_patterns: list[tuple[str, re.Pattern]] = []
         for kw in self.keywords:
-            escaped = re.escape(kw)
-            pattern = re.compile(rf'\b{escaped}\b', re.IGNORECASE)
+            pattern = re.compile(rf'\b{re.escape(kw)}\b', re.IGNORECASE)
             self._keyword_patterns.append((kw, pattern))
 
     def score_job(self, job: dict) -> tuple[float, list]:
@@ -67,6 +67,14 @@ class JobMatcher:
         description = job.get('description', '')
         tags = job.get('tags', '')
         location = job.get('location', '')
+
+        title_lower = title.lower()
+        
+        # --- Negative filtering (reject senior roles for freshers) ---
+        if 'intern' in self.job_type or 'fresher' in self.job_type or 'entry' in self.job_type:
+            senior_keywords = ['senior', 'sr.', 'sr ', 'principal', 'director', 'lead', 'head', 'manager', 'staff']
+            if any(kw in title_lower for kw in senior_keywords):
+                return 0.0, []
 
         # Combine text fields for skill matching
         combined_text = f'{title} {description} {tags}'

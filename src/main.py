@@ -99,43 +99,24 @@ def run() -> None:
         # Initialize components
         # ------------------------------------------------------------------
         from database import JobDatabase
+        from database import JobDatabase
         from scrapers import run_all_scrapers
-        from matcher import JobMatcher
-        from notifier import TelegramNotifier
-
+        
         db = JobDatabase(str(DATA_DIR / 'jobs.db'))
-        matcher = JobMatcher(
-            skills=config['search']['skills'],
-            keywords=config['search']['keywords'],
-            location_preferences=config['search'].get('location_preferences'),
-        )
-        notifier = TelegramNotifier(
-            bot_token=config['telegram']['bot_token'],
-            chat_id=config['telegram'].get('chat_id') or None,
-        )
 
         # ------------------------------------------------------------------
-        # Step 1: Scrape jobs
+        # Step 1: Scrape jobs (Generic keywords for daemon)
         # ------------------------------------------------------------------
-        logger.info('📡 Scraping job boards...')
-        raw_jobs = run_all_scrapers(config['search']['keywords'])
+        logger.info('📡 Scraping job boards (Daemon Mode)...')
+        generic_keywords = ["Software Engineer", "Developer", "Data", "AI", "Intern", "Graduate", "Fresher"]
+        raw_jobs = run_all_scrapers(generic_keywords)
         logger.info(f'Found {len(raw_jobs)} raw jobs across all sources')
 
         # ------------------------------------------------------------------
-        # Step 2: Match and score
-        # ------------------------------------------------------------------
-        logger.info('🎯 Scoring job matches...')
-        min_score = config['search'].get('min_match_score', 40)
-        matched_jobs = matcher.filter_jobs(raw_jobs, min_score)
-        logger.info(
-            f'{len(matched_jobs)} jobs passed minimum match score of {min_score}%'
-        )
-
-        # ------------------------------------------------------------------
-        # Step 3: Save to database
+        # Step 2: Save to database (Store everything, match per user later)
         # ------------------------------------------------------------------
         new_count = 0
-        for job in matched_jobs:
+        for job in raw_jobs:
             if db.add_job(job):
                 new_count += 1
 
@@ -149,38 +130,22 @@ def run() -> None:
         )
 
         # ------------------------------------------------------------------
-        # Step 4: Notify via Telegram
+        # Step 3: Notify users of their new matches
         # ------------------------------------------------------------------
         if new_count > 0:
-            new_jobs = db.get_new_jobs()
-            logger.info(
-                f'📱 Sending {len(new_jobs)} notifications via Telegram...'
-            )
-            notifier.notify_new_jobs(new_jobs)
-            # Mark as notified
-            db.mark_as_notified([j['id'] for j in new_jobs])
-        else:
-            logger.info('No new jobs to notify about.')
+            notify_users_of_new_jobs(db, config)
 
         # ------------------------------------------------------------------
-        # Step 5: Update dashboard
+        # Step 4: Update dashboard
         # ------------------------------------------------------------------
         update_dashboard(db)
 
         # ------------------------------------------------------------------
-        # Step 6: Log stats
+        # Step 5: Log stats
         # ------------------------------------------------------------------
         stats = db.get_stats()
         logger.info(f'📊 Stats: {stats}')
         logger.info('✅ Search complete!')
-
-        # ------------------------------------------------------------------
-        # Auto-save chat_id if newly detected
-        # ------------------------------------------------------------------
-        if notifier.chat_id and not config['telegram'].get('chat_id'):
-            config['telegram']['chat_id'] = notifier.chat_id
-            save_config(config)
-            logger.info('💬 Auto-saved Telegram chat_id to config')
 
     except FileNotFoundError as e:
         logger.error(f'Configuration file not found: {e}')
@@ -196,5 +161,130 @@ def run() -> None:
         sys.exit(1)
 
 
+def notify_users_of_new_jobs(db, config) -> None:
+    """Find and notify users about new jobs that match their profile."""
+    from matcher import JobMatcher
+    import requests
+    bot_token = config['telegram'].get('bot_token', '')
+    if not bot_token or bot_token == "YOUR_TELEGRAM_BOT_TOKEN_HERE":
+        return
+
+    new_jobs = db.get_new_jobs()
+    if not new_jobs:
+        return
+
+    users = db.get_all_users()
+    for user in users:
+        chat_id = user['chat_id']
+        keywords = []
+        if 'Intern' in user.get('job_type', ''):
+            keywords = ["Intern", "Internship", "Trainee"]
+        elif 'Fresher' in user.get('job_type', ''):
+            keywords = ["Junior", "Entry Level", "Graduate", "New Grad", "Fresher", "SDE 1"]
+        else:
+            keywords = user.get('skills', [])
+
+        matcher = JobMatcher(
+            skills=user.get('skills', []),
+            keywords=keywords,
+            location_preferences=user.get('locations', []),
+            job_type=user.get('job_type', ''),
+        )
+
+        matched_jobs = matcher.filter_jobs(new_jobs, min_score=20.0)
+        if matched_jobs:
+            msg = f"🔔 **New Jobs Match Your Profile!**\n\n"
+            for i, job in enumerate(matched_jobs[:5]):
+                msg += f"**{job['title']}** at {job['company']}\n"
+                msg += f"📍 {job['location']} | 💯 Match: {job.get('match_score', 0)}%\n"
+                msg += f"🔗 [Apply Here]({job['url']})\n\n"
+            
+            try:
+                requests.post(f"https://api.telegram.org/bot{bot_token}/sendMessage", json={
+                    "chat_id": chat_id,
+                    "text": msg,
+                    "parse_mode": "Markdown",
+                    "disable_web_page_preview": True
+                })
+                logger.info(f"Notified {user['name']} about {len(matched_jobs)} new jobs")
+            except Exception as e:
+                logger.error(f"Failed to notify {user['name']}: {e}")
+
+    # Mark all new jobs as viewed so they aren't processed again
+    db.mark_as_notified([j['id'] for j in new_jobs])
+
+
+def run_user_hunt(chat_id: str) -> None:
+    """Run a personalized job hunt for a specific user from existing DB jobs."""
+    import asyncio
+    try:
+        config = load_config()
+        db = JobDatabase(str(DATA_DIR / 'jobs.db'))
+        user = db.get_user(chat_id)
+        if not user:
+            logger.error(f"User {chat_id} not found.")
+            return
+
+        logger.info(f"🚀 Running personalized hunt for {user['name']}...")
+        
+        # Build keywords based on job_type
+        keywords = []
+        if 'Intern' in user.get('job_type', ''):
+            keywords = ["Intern", "Internship", "Trainee"]
+        elif 'Fresher' in user.get('job_type', ''):
+            keywords = ["Junior", "Entry Level", "Graduate", "New Grad", "Fresher", "SDE 1"]
+        else:
+            keywords = user.get('skills', [])
+
+        matcher = JobMatcher(
+            skills=user.get('skills', []),
+            keywords=keywords,
+            location_preferences=user.get('locations', []),
+            job_type=user.get('job_type', ''),
+        )
+
+        # Get recent jobs from DB
+        all_jobs = db.get_all_jobs()
+        # Sort by id descending to get newest
+        all_jobs.sort(key=lambda j: j.get('id', 0), reverse=True)
+        recent_jobs = all_jobs[:500]  # Look at the last 500 jobs
+
+        # Score them
+        matched_jobs = matcher.filter_jobs(recent_jobs, min_score=20.0)
+        
+        # Send top 10 matches
+        if not matched_jobs:
+            msg = "I couldn't find any recent jobs matching your profile. Check back later!"
+        else:
+            msg = f"🎯 Found {len(matched_jobs)} matching jobs! Here are your top matches:\n\n"
+            for i, job in enumerate(matched_jobs[:10]):
+                msg += f"{i+1}. **{job['title']}** at {job['company']}\n"
+                msg += f"📍 {job['location']} | 💯 Match: {job.get('match_score', 0)}%\n"
+                msg += f"🔗 [Apply Here]({job['url']})\n\n"
+
+        # Send via telegram
+        import requests
+        bot_token = config['telegram'].get('bot_token', '')
+        url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+        payload = {
+            "chat_id": chat_id,
+            "text": msg,
+            "parse_mode": "Markdown",
+            "disable_web_page_preview": True
+        }
+        requests.post(url, json=payload)
+        logger.info(f"✅ Sent personalized results to {user['name']}")
+
+    except Exception as e:
+        logger.error(f"Error in user hunt: {e}")
+
 if __name__ == '__main__':
-    run()
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--user', type=str, help='Run personalized hunt for a specific chat_id')
+    args = parser.parse_args()
+
+    if args.user:
+        run_user_hunt(args.user)
+    else:
+        run()

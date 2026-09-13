@@ -407,6 +407,31 @@ def run_all_scrapers(keywords: list) -> list:
         ('CareerBuilder', scrape_careerbuilder),
     ]
 
+    try:
+        from advanced_scrapers.hub_scraper import scrape_hubs
+        from advanced_scrapers.ats_scraper import scrape_ats_for_company
+        from company_manager import get_target_companies
+        
+        # Add Hub Scrapers (keywords-only wrapper)
+        scrapers.append(('Startup Hubs (15+ platforms)', scrape_hubs))
+        
+        # ATS scraper with batch limiting (scrape 50 companies per cycle)
+        def ats_wrapper(keywords: list) -> list:
+            import time
+            companies = get_target_companies()
+            all_ats_jobs = []
+            batch_size = 50
+            for i, company in enumerate(companies[:batch_size]):
+                jobs = scrape_ats_for_company(company, keywords)
+                all_ats_jobs.extend(jobs)
+                if i % 10 == 9:
+                    time.sleep(2)  # Polite delay every 10 companies
+            return all_ats_jobs
+            
+        scrapers.append(('ATS APIs (Greenhouse/Lever)', ats_wrapper))
+    except ImportError as e:
+        logger.warning(f"Advanced scrapers not found or failed to import: {e}")
+
     for name, scraper_fn in scrapers:
         try:
             jobs = scraper_fn(keywords)
