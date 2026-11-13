@@ -1,0 +1,110 @@
+[
+    {
+        "chat_id": "5405969378",
+        "name": "Dady 420",
+        "branch": "Cse",
+        "year": "Final Year",
+        "skills": [
+            "Java",
+            "react",
+            "nodejs",
+            "dsa"
+        ],
+        "job_type": "Fresher / Entry-Level",
+        "industries": [
+            "AI",
+            "saas"
+        ],
+        "locations": [
+            "Remote"
+        ],
+        "expected_salary": null,
+        "watchlist": []
+    },
+    {
+        "chat_id": "8912160111",
+        "name": "Diwakar",
+        "branch": "CSE",
+        "year": "Final Year",
+        "skills": [
+            "Python",
+            "JavaScript",
+            "C#",
+            "TypeScript",
+            "C++",
+            "Go",
+            "Machine Learning",
+            "PyTorch",
+            "Deep Learning",
+            "TensorFlow",
+            "NLP",
+            "Generative AI",
+            "Next.js",
+            "React",
+            "Vue",
+            "HTML/CSS",
+            "Tailwind CSS",
+            "FastAPI",
+            "Node.js",
+            "Django",
+            "Flask",
+            "MongoDB",
+            "Express",
+            "PostgreSQL",
+            "AWS",
+            "Git",
+            "Linux",
+            "Docker",
+            "Azure"
+        ],
+        "job_type": "Internship",
+        "industries": [
+            "AI",
+            "ML",
+            "Saas",
+            "Web DEvelopment"
+        ],
+        "locations": [
+            "Remote",
+            "Bengaluru",
+            "Pune",
+            "Hyderabad"
+        ],
+        "expected_salary": "\u20b915k - 30k/mo",
+        "watchlist": []
+    },
+    {
+        "chat_id": "7446996660",
+        "name": "Rajat sharma",
+        "branch": "CSE AI-ML",
+        "year": "Final Year",
+        "skills": [
+            "Python",
+            "Docker",
+            "AWS",
+            "Azure",
+            "CI/CD",
+            "Git",
+            "React Native",
+            "Android",
+            "Flask",
+            "MongoDB",
+            "PostgreSQL",
+            "Node.js",
+            "Django",
+            "Spring Boot",
+            "FastAPI",
+            "Express"
+        ],
+        "job_type": "High Stipend Internship",
+        "industries": [
+            "AI ML Fintech web development \nMobile development android developer"
+        ],
+        "locations": [
+            "Remote",
+            "Pune"
+        ],
+        "expected_salary": "< \u20b915,000/mo",
+        "watchlist": []
+    }
+]

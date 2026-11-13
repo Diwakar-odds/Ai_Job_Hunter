@@ -88,6 +88,53 @@ class JobDatabase:
                         FOREIGN KEY (chat_id) REFERENCES users(chat_id)
                     )
                 ''')
+                cursor.execute('''
+                    CREATE TABLE IF NOT EXISTS user_notifications (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        chat_id TEXT NOT NULL,
+                        job_id INTEGER NOT NULL,
+                        sent_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                        UNIQUE(chat_id, job_id)
+                    )
+                ''')
+                cursor.execute('CREATE INDEX IF NOT EXISTS idx_user_notif_chat_job ON user_notifications(chat_id, job_id)')
+                cursor.execute('CREATE INDEX IF NOT EXISTS idx_jobs_found_date ON jobs(found_date)')
+                cursor.execute('CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status)')
+                # Auto-migrate new columns for users table if not present
+                for col, col_type in [('expected_salary', 'TEXT'), ('watchlist', 'TEXT')]:
+                    try:
+                        cursor.execute(f'ALTER TABLE users ADD COLUMN {col} {col_type}')
+                    except sqlite3.OperationalError:
+                        pass
+
+                # Auto-seed users from data/users_seed.json if users table is empty
+                cursor.execute('SELECT COUNT(*) as cnt FROM users')
+                if cursor.fetchone()['cnt'] == 0:
+                    seed_path = Path(__file__).parent.parent / 'data' / 'users_seed.json'
+                    if seed_path.exists():
+                        try:
+                            with open(seed_path, 'r', encoding='utf-8') as f:
+                                seed_users = json.load(f)
+                            for u in seed_users:
+                                cursor.execute('''
+                                    INSERT INTO users (chat_id, name, branch, year, skills, job_type, industries, locations, expected_salary, watchlist)
+                                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                ''', (
+                                    u.get('chat_id'),
+                                    u.get('name'),
+                                    u.get('branch'),
+                                    u.get('year'),
+                                    json.dumps(u.get('skills', [])),
+                                    u.get('job_type'),
+                                    json.dumps(u.get('industries', [])),
+                                    json.dumps(u.get('locations', [])),
+                                    u.get('expected_salary'),
+                                    json.dumps(u.get('watchlist', []))
+                                ))
+                            logger.info(f'Auto-seeded {len(seed_users)} users from users_seed.json')
+                        except Exception as se:
+                            logger.warning(f'Could not auto-seed users: {se}')
+
                 conn.commit()
                 logger.info('Database tables initialized.')
         except sqlite3.Error as e:
@@ -167,6 +214,30 @@ class JobDatabase:
         except sqlite3.Error as e:
             logger.error(f'Failed to fetch jobs: {e}')
             return []
+
+    def get_job_by_id(self, job_id: int) -> Optional[dict]:
+        """Fetch a single job by its ID."""
+        try:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute('SELECT * FROM jobs WHERE id = ?', (job_id,))
+                row = cursor.fetchone()
+                return dict(row) if row else None
+        except sqlite3.Error as e:
+            logger.error(f'Failed to fetch job {job_id}: {e}')
+            return None
+
+    def get_job_by_url(self, url: str) -> Optional[dict]:
+        """Fetch a single job by its URL."""
+        try:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute('SELECT * FROM jobs WHERE url = ?', (url,))
+                row = cursor.fetchone()
+                return dict(row) if row else None
+        except sqlite3.Error as e:
+            logger.error(f'Failed to fetch job by url: {e}')
+            return None
 
     def update_status(self, job_id: int, status: str) -> None:
         """Update the status of a job.
@@ -258,6 +329,135 @@ class JobDatabase:
         except sqlite3.Error as e:
             logger.error(f'Failed to mark jobs as notified: {e}')
 
+    def record_notification(self, chat_id: str, job_ids: list) -> None:
+        """Record that a set of jobs was notified to a specific user.
+
+        Args:
+            chat_id: User's chat ID.
+            job_ids: List of job database IDs.
+        """
+        if not job_ids:
+            return
+        try:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                rows = [(str(chat_id), jid) for jid in job_ids]
+                cursor.executemany(
+                    'INSERT OR IGNORE INTO user_notifications (chat_id, job_id) VALUES (?, ?)',
+                    rows
+                )
+                conn.commit()
+                logger.info(f'Recorded notification of {len(job_ids)} jobs for user {chat_id}.')
+        except sqlite3.Error as e:
+            logger.error(f'Failed to record user notification: {e}')
+
+    def get_sent_job_ids_for_user(self, chat_id: str) -> set:
+        """Get set of job IDs already notified to a user."""
+        try:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    'SELECT job_id FROM user_notifications WHERE chat_id = ?',
+                    (str(chat_id),)
+                )
+                return {row[0] for row in cursor.fetchall()}
+        except sqlite3.Error as e:
+            logger.error(f'Failed to get sent job IDs: {e}')
+            return set()
+
+    def get_unsent_jobs_for_user(self, chat_id: str, max_age_days: int = 20, limit: int = 500) -> list:
+        """Get fresh jobs that have NOT yet been sent to this user.
+
+        Args:
+            chat_id: User chat ID.
+            max_age_days: Maximum age of job from found_date (default: 20 days).
+            limit: Maximum jobs to return.
+        """
+        try:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                query = f"""
+                    SELECT j.* FROM jobs j
+                    LEFT JOIN user_notifications un 
+                        ON j.id = un.job_id AND un.chat_id = ?
+                    WHERE un.id IS NULL
+                      AND j.found_date >= datetime('now', '-{int(max_age_days)} days')
+                    ORDER BY j.found_date DESC, j.id DESC
+                    LIMIT ?
+                """
+                cursor.execute(query, (str(chat_id), limit))
+                return [dict(row) for row in cursor.fetchall()]
+        except sqlite3.Error as e:
+            logger.error(f'Failed to fetch unsent jobs for {chat_id}: {e}')
+            return []
+
+    def get_fresh_jobs(self, max_age_days: int = 20, limit: int = 500) -> list:
+        """Return jobs found within the last max_age_days.
+
+        Args:
+            max_age_days: Maximum age in days (default: 20 days).
+            limit: Maximum jobs to return.
+        """
+        try:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    f"""SELECT * FROM jobs 
+                        WHERE found_date >= datetime('now', '-{int(max_age_days)} days')
+                        ORDER BY found_date DESC, id DESC
+                        LIMIT ?""",
+                    (limit,)
+                )
+                return [dict(row) for row in cursor.fetchall()]
+        except sqlite3.Error as e:
+            logger.error(f'Failed to fetch fresh jobs: {e}')
+            return []
+
+    def delete_expired_jobs(self, max_age_days: int = 20) -> int:
+        """Permanently delete jobs older than max_age_days from the database.
+
+        Args:
+            max_age_days: Jobs found before this many days ago are deleted.
+
+        Returns:
+            Number of deleted job records.
+        """
+        try:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                # 1. Clean up user_notifications for expired jobs
+                cursor.execute(
+                    f"""DELETE FROM user_notifications WHERE job_id IN (
+                        SELECT id FROM jobs WHERE found_date < datetime('now', '-{int(max_age_days)} days')
+                    )"""
+                )
+                # 2. Delete the expired jobs themselves
+                cursor.execute(
+                    f"DELETE FROM jobs WHERE found_date < datetime('now', '-{int(max_age_days)} days')"
+                )
+                deleted_count = cursor.rowcount
+                conn.commit()
+                if deleted_count > 0:
+                    logger.info(f'Deleted {deleted_count} expired jobs (> {max_age_days} days old).')
+                return deleted_count
+        except sqlite3.Error as e:
+            logger.error(f'Failed to delete expired jobs: {e}')
+            return 0
+
+    def reset_viewed_jobs(self) -> int:
+        """Reset jobs stuck in 'viewed' status back to 'new' for per-user processing."""
+        try:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute("UPDATE jobs SET status = 'new' WHERE status = 'viewed'")
+                updated = cursor.rowcount
+                conn.commit()
+                logger.info(f'Reset {updated} jobs from "viewed" to "new".')
+                return updated
+        except sqlite3.Error as e:
+            logger.error(f'Failed to reset viewed jobs: {e}')
+            return 0
+
     def export_for_dashboard(self) -> str:
         """Export all jobs as a JSON string for the dashboard.
 
@@ -277,8 +477,8 @@ class JobDatabase:
             with self._get_connection() as conn:
                 cursor = conn.cursor()
                 cursor.execute('''
-                    INSERT INTO users (chat_id, name, branch, year, skills, job_type, industries, locations)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO users (chat_id, name, branch, year, skills, job_type, industries, locations, expected_salary, watchlist)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(chat_id) DO UPDATE SET
                         name=excluded.name,
                         branch=excluded.branch,
@@ -286,7 +486,9 @@ class JobDatabase:
                         skills=excluded.skills,
                         job_type=excluded.job_type,
                         industries=excluded.industries,
-                        locations=excluded.locations
+                        locations=excluded.locations,
+                        expected_salary=coalesce(excluded.expected_salary, users.expected_salary),
+                        watchlist=coalesce(excluded.watchlist, users.watchlist)
                 ''', (
                     str(user_data.get('chat_id', '')),
                     user_data.get('name', ''),
@@ -295,7 +497,9 @@ class JobDatabase:
                     json.dumps(user_data.get('skills', [])),
                     user_data.get('job_type', ''),
                     json.dumps(user_data.get('industries', [])),
-                    json.dumps(user_data.get('locations', []))
+                    json.dumps(user_data.get('locations', [])),
+                    str(user_data.get('expected_salary', 'Any')),
+                    json.dumps(user_data.get('watchlist', []))
                 ))
                 conn.commit()
                 return True
@@ -313,12 +517,16 @@ class JobDatabase:
                     return None
                 user = dict(row)
                 # Parse JSON fields
-                for field in ['skills', 'industries', 'locations']:
+                for field in ['skills', 'industries', 'locations', 'watchlist']:
                     if user.get(field):
                         try:
                             user[field] = json.loads(user[field])
                         except:
                             user[field] = []
+                    else:
+                        user[field] = []
+                if not user.get('expected_salary'):
+                    user['expected_salary'] = 'Any'
                 return user
         except sqlite3.Error as e:
             logger.error(f"Failed to get user: {e}")
@@ -332,17 +540,65 @@ class JobDatabase:
                 users = []
                 for row in cursor.fetchall():
                     u = dict(row)
-                    for field in ['skills', 'industries', 'locations']:
+                    for field in ['skills', 'industries', 'locations', 'watchlist']:
                         if u.get(field):
                             try:
                                 u[field] = json.loads(u[field])
                             except:
                                 u[field] = []
+                        else:
+                            u[field] = []
+                    if not u.get('expected_salary'):
+                        u['expected_salary'] = 'Any'
                     users.append(u)
                 return users
         except sqlite3.Error as e:
             logger.error(f"Failed to get all users: {e}")
             return []
+
+    def update_user_field(self, chat_id: str, field: str, value) -> bool:
+        """Update a specific field for a user."""
+        allowed_fields = {'name', 'branch', 'year', 'skills', 'job_type', 'industries', 'locations', 'expected_salary', 'watchlist'}
+        if field not in allowed_fields:
+            return False
+        if field in {'skills', 'industries', 'locations', 'watchlist'} and isinstance(value, (list, dict)):
+            val_str = json.dumps(value)
+        else:
+            val_str = str(value)
+        try:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute(f"UPDATE users SET {field} = ? WHERE chat_id = ?", (val_str, str(chat_id)))
+                conn.commit()
+                return True
+        except sqlite3.Error as e:
+            logger.error(f"Failed to update user field {field}: {e}")
+            return False
+
+    def add_to_watchlist(self, chat_id: str, company: str) -> bool:
+        user = self.get_user(chat_id)
+        if not user:
+            return False
+        watchlist = user.get('watchlist') or []
+        c_clean = company.strip()
+        if c_clean and c_clean.lower() not in [w.lower() for w in watchlist]:
+            watchlist.append(c_clean)
+            return self.update_user_field(chat_id, 'watchlist', watchlist)
+        return True
+
+    def remove_from_watchlist(self, chat_id: str, company: str) -> bool:
+        user = self.get_user(chat_id)
+        if not user:
+            return False
+        watchlist = user.get('watchlist') or []
+        watchlist = [w for w in watchlist if w.lower() != company.strip().lower()]
+        return self.update_user_field(chat_id, 'watchlist', watchlist)
+
+    def get_user_watchlist(self, chat_id: str) -> list:
+        user = self.get_user(chat_id)
+        if not user:
+            return []
+        return user.get('watchlist') or []
 
     def delete_user(self, chat_id: str) -> bool:
         try:

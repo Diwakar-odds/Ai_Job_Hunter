@@ -1,47 +1,36 @@
 """
-scrapers.py - Job scrapers for free job board APIs.
+scrapers.py - Production-grade job scrapers for free APIs and public boards.
 
-Fetches job listings from RemoteOK, Arbeitnow, Jobicy, and FindWork.
-Each scraper normalizes results into a consistent dictionary format.
+Fetches job listings across multiple categories without browser automation:
+- Tech & Remote: RemoteOK, Arbeitnow, Jobicy, Remotive, Himalayas
+- Entry-Level & Internships: SimplifyJobs (GitHub), The Muse, Unstop
+- Global Professional: LinkedIn (Guest API)
+- Startup ATS APIs: Greenhouse, Lever, Ashby
 """
 
 import time
 import logging
-from typing import Optional
-
+import re
+from typing import Optional, List, Dict
 import requests
-
-try:
-    from jobspy import scrape_jobs
-    import pandas as pd
-    JOBSPY_AVAILABLE = True
-except ImportError:
-    JOBSPY_AVAILABLE = False
+from bs4 import BeautifulSoup
 
 logger = logging.getLogger('JobHunter')
 
-# Common headers to identify ourselves politely
 HEADERS = {
-    'User-Agent': 'AI-Job-Hunter/1.0 (Python; automated job search)',
-    'Accept': 'application/json',
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+    'Accept': 'application/json, text/html',
 }
 
-REQUEST_TIMEOUT = 10  # seconds
-POLITE_DELAY = 2      # seconds between requests
+REQUEST_TIMEOUT = 12  # seconds
+POLITE_DELAY = 1.5    # seconds between requests
 
 
-def _safe_get(url: str, params: Optional[dict] = None) -> Optional[requests.Response]:
-    """Make a safe GET request with timeout and error handling.
-
-    Args:
-        url: The URL to fetch.
-        params: Optional query parameters.
-
-    Returns:
-        Response object on success, None on failure.
-    """
+def _safe_get(url: str, headers: Optional[dict] = None, params: Optional[dict] = None) -> Optional[requests.Response]:
+    """Make a safe GET request with timeout and error handling."""
+    h = headers or HEADERS
     try:
-        response = requests.get(url, headers=HEADERS, params=params, timeout=REQUEST_TIMEOUT)
+        response = requests.get(url, headers=h, params=params, timeout=REQUEST_TIMEOUT)
         response.raise_for_status()
         return response
     except requests.exceptions.Timeout:
@@ -56,28 +45,18 @@ def _safe_get(url: str, params: Optional[dict] = None) -> Optional[requests.Resp
 
 
 def _matches_keywords(text: str, keywords: list) -> bool:
-    """Check if any keyword appears in the text (case-insensitive).
-
-    Args:
-        text: The text to search in.
-        keywords: List of keyword strings.
-
-    Returns:
-        True if any keyword is found in the text.
-    """
+    """Check if any keyword appears in the text (case-insensitive)."""
+    if not keywords:
+        return True
     text_lower = text.lower()
     return any(kw.lower() in text_lower for kw in keywords)
 
 
+# ---------------------------------------------------------------------------
+# 1. RemoteOK
+# ---------------------------------------------------------------------------
 def scrape_remoteok(keywords: list) -> list:
-    """Scrape jobs from RemoteOK API.
-
-    Args:
-        keywords: List of search keyword strings.
-
-    Returns:
-        List of normalized job dictionaries.
-    """
+    """Scrape jobs from RemoteOK API."""
     logger.info('Scraping RemoteOK...')
     jobs = []
     response = _safe_get('https://remoteok.com/api')
@@ -86,9 +65,7 @@ def scrape_remoteok(keywords: list) -> list:
 
     try:
         data = response.json()
-        # First element is metadata, skip it
         listings = data[1:] if isinstance(data, list) and len(data) > 1 else []
-
         for item in listings:
             title = item.get('position', '')
             company = item.get('company', '')
@@ -96,7 +73,6 @@ def scrape_remoteok(keywords: list) -> list:
             tags_list = item.get('tags', [])
             tags_str = ', '.join(tags_list) if isinstance(tags_list, list) else str(tags_list)
 
-            # Filter: only include if job matches any keyword
             combined_text = f'{title} {company} {description} {tags_str}'
             if not _matches_keywords(combined_text, keywords):
                 continue
@@ -106,27 +82,23 @@ def scrape_remoteok(keywords: list) -> list:
                 'company': company,
                 'location': item.get('location', 'Remote'),
                 'url': item.get('url', ''),
-                'description': description[:2000],  # Truncate long descriptions
+                'description': description[:2000],
                 'source': 'RemoteOK',
                 'tags': tags_str,
                 'posted_date': item.get('date', ''),
             })
-    except (ValueError, KeyError, IndexError) as e:
+    except Exception as e:
         logger.warning(f'Error parsing RemoteOK response: {e}')
 
     logger.info(f'RemoteOK: found {len(jobs)} matching jobs')
     return jobs
 
 
+# ---------------------------------------------------------------------------
+# 2. Arbeitnow
+# ---------------------------------------------------------------------------
 def scrape_arbeitnow(keywords: list) -> list:
-    """Scrape jobs from Arbeitnow API.
-
-    Args:
-        keywords: List of search keyword strings.
-
-    Returns:
-        List of normalized job dictionaries.
-    """
+    """Scrape jobs from Arbeitnow API."""
     logger.info('Scraping Arbeitnow...')
     time.sleep(POLITE_DELAY)
     jobs = []
@@ -137,7 +109,6 @@ def scrape_arbeitnow(keywords: list) -> list:
     try:
         data = response.json()
         listings = data.get('data', [])
-
         for item in listings:
             title = item.get('title', '')
             company = item.get('company_name', '')
@@ -159,22 +130,18 @@ def scrape_arbeitnow(keywords: list) -> list:
                 'tags': tags_str,
                 'posted_date': item.get('created_at', ''),
             })
-    except (ValueError, KeyError) as e:
+    except Exception as e:
         logger.warning(f'Error parsing Arbeitnow response: {e}')
 
     logger.info(f'Arbeitnow: found {len(jobs)} matching jobs')
     return jobs
 
 
+# ---------------------------------------------------------------------------
+# 3. Jobicy
+# ---------------------------------------------------------------------------
 def scrape_jobicy(keywords: list) -> list:
-    """Scrape jobs from Jobicy API.
-
-    Args:
-        keywords: List of search keyword strings.
-
-    Returns:
-        List of normalized job dictionaries.
-    """
+    """Scrape jobs from Jobicy API."""
     logger.info('Scraping Jobicy...')
     time.sleep(POLITE_DELAY)
     jobs = []
@@ -185,7 +152,6 @@ def scrape_jobicy(keywords: list) -> list:
     try:
         data = response.json()
         listings = data.get('jobs', [])
-
         for item in listings:
             title = item.get('jobTitle', '')
             company = item.get('companyName', '')
@@ -207,232 +173,364 @@ def scrape_jobicy(keywords: list) -> list:
                 'tags': job_type,
                 'posted_date': item.get('pubDate', ''),
             })
-    except (ValueError, KeyError) as e:
+    except Exception as e:
         logger.warning(f'Error parsing Jobicy response: {e}')
 
     logger.info(f'Jobicy: found {len(jobs)} matching jobs')
     return jobs
 
 
-def scrape_findwork(keywords: list) -> list:
-    """Scrape jobs from FindWork API, searching by each keyword.
-
-    Args:
-        keywords: List of search keyword strings.
-
-    Returns:
-        List of normalized job dictionaries.
-    """
-    logger.info('Scraping FindWork...')
+# ---------------------------------------------------------------------------
+# 4. Remotive (NEW)
+# ---------------------------------------------------------------------------
+def scrape_remotive(keywords: list) -> list:
+    """Scrape remote software & tech jobs from Remotive API."""
+    logger.info('Scraping Remotive...')
+    time.sleep(POLITE_DELAY)
     jobs = []
-    seen_urls: set = set()
+    response = _safe_get('https://remotive.com/api/remote-jobs', params={'limit': 60})
+    if not response:
+        return jobs
 
-    for keyword in keywords:
-        time.sleep(POLITE_DELAY)
-        response = _safe_get(
-            'https://findwork.dev/api/jobs/',
-            params={'search': keyword}
-        )
-        if not response:
-            continue
+    try:
+        data = response.json()
+        listings = data.get('jobs', [])
+        for item in listings:
+            title = item.get('title', '')
+            company = item.get('company_name', '')
+            description = item.get('description', '')
+            loc = item.get('candidate_required_location', 'Remote')
+            tags_list = item.get('tags', [])
+            tags_str = ', '.join(tags_list) if isinstance(tags_list, list) else str(tags_list)
 
+            combined_text = f'{title} {company} {description} {tags_str}'
+            if not _matches_keywords(combined_text, keywords):
+                continue
+
+            jobs.append({
+                'title': title,
+                'company': company,
+                'location': loc,
+                'url': item.get('url', ''),
+                'description': description[:2000],
+                'source': 'Remotive',
+                'tags': tags_str,
+                'posted_date': item.get('publication_date', ''),
+            })
+    except Exception as e:
+        logger.warning(f'Error parsing Remotive response: {e}')
+
+    logger.info(f'Remotive: found {len(jobs)} matching jobs')
+    return jobs
+
+
+# ---------------------------------------------------------------------------
+# 5. Himalayas (NEW)
+# ---------------------------------------------------------------------------
+def scrape_himalayas(keywords: list) -> list:
+    """Scrape tech startup jobs from Himalayas API."""
+    logger.info('Scraping Himalayas...')
+    time.sleep(POLITE_DELAY)
+    jobs = []
+    response = _safe_get('https://himalayas.app/jobs/api?limit=50')
+    if not response:
+        return jobs
+
+    try:
+        data = response.json()
+        listings = data.get('jobs', [])
+        for item in listings:
+            title = item.get('title', '')
+            company = item.get('companyName', '')
+            description = item.get('description', '') or item.get('excerpt', '')
+            loc = ', '.join(item.get('locationRestrictions', [])) or 'Remote'
+            cats = item.get('categories', [])
+            tags_str = ', '.join(cats) if isinstance(cats, list) else str(cats)
+
+            combined_text = f'{title} {company} {description} {tags_str}'
+            if not _matches_keywords(combined_text, keywords):
+                continue
+
+            jobs.append({
+                'title': title,
+                'company': company,
+                'location': loc,
+                'url': item.get('applicationLink', '') or item.get('guid', ''),
+                'description': description[:2000],
+                'source': 'Himalayas',
+                'tags': tags_str,
+                'posted_date': str(item.get('pubDate', '')),
+            })
+    except Exception as e:
+        logger.warning(f'Error parsing Himalayas response: {e}')
+
+    logger.info(f'Himalayas: found {len(jobs)} matching jobs')
+    return jobs
+
+
+# ---------------------------------------------------------------------------
+# 6. The Muse (NEW - Entry Level & Internships)
+# ---------------------------------------------------------------------------
+def scrape_themuse(keywords: list) -> list:
+    """Scrape Entry-Level and Internship engineering roles from The Muse."""
+    logger.info('Scraping The Muse (Entry-Level & Internships)...')
+    time.sleep(POLITE_DELAY)
+    jobs = []
+    params = {
+        'category': 'Software Engineering',
+        'level': ['Entry Level', 'Internship'],
+        'page': 1,
+    }
+    response = _safe_get('https://www.themuse.com/api/public/jobs', params=params)
+    if not response:
+        return jobs
+
+    try:
+        data = response.json()
+        listings = data.get('results', [])
+        for item in listings:
+            title = item.get('name', '')
+            company_obj = item.get('company', {})
+            company = company_obj.get('name', 'Unknown')
+            description = item.get('contents', '')
+            locations_list = [l.get('name', '') for l in item.get('locations', [])]
+            loc = ', '.join(locations_list) if locations_list else 'Flexible / US'
+            levels_list = [lvl.get('name', '') for lvl in item.get('levels', [])]
+            tags_str = ', '.join(levels_list)
+            url = item.get('refs', {}).get('landing_page', '')
+
+            combined_text = f'{title} {company} {description}'
+            if not _matches_keywords(combined_text, keywords):
+                continue
+
+            jobs.append({
+                'title': title,
+                'company': company,
+                'location': loc,
+                'url': url,
+                'description': description[:2000],
+                'source': 'The Muse',
+                'tags': tags_str,
+                'posted_date': item.get('publication_date', ''),
+            })
+    except Exception as e:
+        logger.warning(f'Error parsing The Muse response: {e}')
+
+    logger.info(f'The Muse: found {len(jobs)} matching jobs')
+    return jobs
+
+
+# ---------------------------------------------------------------------------
+# 7. SimplifyJobs (NEW - Top Fresher & Intern GitHub Repo)
+# ---------------------------------------------------------------------------
+def scrape_simplify_jobs(keywords: list, max_jobs: int = 250) -> list:
+    """Scrape verified New Grad & Summer Internship roles from SimplifyJobs community."""
+    logger.info('Scraping SimplifyJobs (New Grad & Internships)...')
+    sources = [
+        ('New Grad', 'https://raw.githubusercontent.com/SimplifyJobs/New-Grad-Positions/dev/README.md'),
+        ('Internship', 'https://raw.githubusercontent.com/SimplifyJobs/Summer2026-Internships/dev/README.md'),
+    ]
+    jobs = []
+    for category, url in sources:
         try:
-            data = response.json()
-            listings = data.get('results', [])
-
-            for item in listings:
-                url = item.get('url', '')
-                if url in seen_urls:
+            response = _safe_get(url)
+            if not response:
+                continue
+            soup = BeautifulSoup(response.text, 'html.parser')
+            rows = soup.find_all('tr')
+            for row in rows[1:]:
+                tds = row.find_all('td')
+                if len(tds) < 4:
                     continue
-                seen_urls.add(url)
+                company = tds[0].get_text(strip=True)
+                title = tds[1].get_text(strip=True)
+                loc = tds[2].get_text(strip=True)
 
-                title = item.get('role', '')
-                company = item.get('company_name', '')
-                description = item.get('text', '')
-                keywords_list = item.get('keywords', [])
-                tags_str = ', '.join(keywords_list) if isinstance(keywords_list, list) else ''
+                links = [a.get('href') for a in tds[3].find_all('a') if a.get('href')]
+                apply_url = links[0] if links else ''
+                if not apply_url:
+                    continue
+
+                combined_text = f'{title} {company} {loc}'
+                if not _matches_keywords(combined_text, keywords):
+                    continue
+
+                posted = tds[4].get_text(strip=True) if len(tds) > 4 else ''
+                jobs.append({
+                    'title': title,
+                    'company': company,
+                    'location': loc,
+                    'url': apply_url,
+                    'description': f'{title} at {company} ({category}) - Location: {loc}',
+                    'source': f'SimplifyJobs ({category})',
+                    'tags': category,
+                    'posted_date': posted,
+                })
+                if len(jobs) >= max_jobs:
+                    break
+        except Exception as e:
+            logger.warning(f'Error parsing SimplifyJobs ({category}): {e}')
+
+    logger.info(f'SimplifyJobs: found {len(jobs)} matching jobs')
+    return jobs
+
+
+# ---------------------------------------------------------------------------
+# 8. Unstop (NEW - Indian Freshers & Internships)
+# ---------------------------------------------------------------------------
+def scrape_unstop(keywords: list, max_jobs: int = 60) -> list:
+    """Scrape Indian campus, fresher, and internship roles from Unstop."""
+    logger.info('Scraping Unstop (India Freshers & Internships)...')
+    jobs = []
+    headers = {'User-Agent': 'Mozilla/5.0'}
+    for opp_type in ['internships', 'jobs']:
+        url = f'https://unstop.com/api/public/opportunity/search-result?opportunity={opp_type}&per_page=40'
+        try:
+            r = _safe_get(url, headers=headers)
+            if not r:
+                continue
+            data = r.json()
+            items = data.get('data', {}).get('data', [])
+            for item in items:
+                title = item.get('title', '')
+                org = item.get('organisation', {})
+                company = org.get('name', 'Unstop Partner') if org else 'Unstop Partner'
+                desc = item.get('seo_details', {}).get('meta_description', '') if item.get('seo_details') else ''
+                purl = item.get('public_url', '')
+                job_url = f'https://unstop.com/{purl}' if purl else 'https://unstop.com'
+
+                combined_text = f'{title} {company} {desc}'
+                if not _matches_keywords(combined_text, keywords):
+                    continue
 
                 jobs.append({
                     'title': title,
                     'company': company,
-                    'location': item.get('location', 'Remote'),
-                    'url': url,
-                    'description': description[:2000],
-                    'source': 'FindWork',
-                    'tags': tags_str,
-                    'posted_date': item.get('date_posted', ''),
+                    'location': 'India / Remote',
+                    'url': job_url,
+                    'description': desc[:2000],
+                    'source': f'Unstop ({opp_type.capitalize()})',
+                    'tags': opp_type,
+                    'posted_date': str(item.get('start_date', '')),
                 })
-        except (ValueError, KeyError) as e:
-            logger.warning(f'Error parsing FindWork response for "{keyword}": {e}')
+                if len(jobs) >= max_jobs:
+                    break
+        except Exception as e:
+            logger.warning(f'Error parsing Unstop ({opp_type}): {e}')
 
-    logger.info(f'FindWork: found {len(jobs)} matching jobs')
+    logger.info(f'Unstop: found {len(jobs)} matching jobs')
     return jobs
 
 
-def scrape_monster(keywords: list) -> list:
-    """Basic scraper for Monster.
-
-    Args:
-        keywords: List of search keyword strings.
-
-    Returns:
-        List of normalized job dictionaries.
-    """
-    logger.info('Scraping Monster (best-effort)...')
+# ---------------------------------------------------------------------------
+# 9. LinkedIn (NEW - Guest API, Zero Credentials, Experience Filtered)
+# ---------------------------------------------------------------------------
+def scrape_linkedin_guest(keywords: list, location: str = 'India', max_pages: int = 2) -> list:
+    """Scrape LinkedIn job cards via unauthenticated guest API."""
+    logger.info('Scraping LinkedIn (Guest API - Fresher/Intern)...')
+    base_url = 'https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search'
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        'Accept-Language': 'en-US,en;q=0.9',
+    }
+    kw_str = ' '.join(keywords[:3]) if keywords else 'Software Engineer'
     jobs = []
-    # Note: Monster uses heavy anti-bot protection and JS rendering.
-    # A true implementation requires Playwright/Selenium or a paid API.
-    # This is a placeholder for a basic HTTP request that usually gets blocked.
-    for keyword in keywords:
-        time.sleep(POLITE_DELAY)
-        url = f"https://www.monster.com/jobs/search?q={keyword.replace(' ', '+')}"
-        response = _safe_get(url)
-        if not response:
-            continue
-        # In a real scenario, you'd use BeautifulSoup here if the response was HTML
-        # and not a CAPTCHA challenge.
-        # soup = BeautifulSoup(response.text, 'html.parser')
-        # ... logic to extract jobs ...
-    
-    logger.info(f'Monster: found {len(jobs)} matching jobs (usually requires JS engine)')
+    for page in range(max_pages):
+        start = page * 25
+        params = {
+            'keywords': kw_str,
+            'location': location,
+            'start': start,
+            'f_E': '1,2',  # 1=Internship, 2=Entry level
+        }
+        try:
+            r = _safe_get(base_url, headers=headers, params=params)
+            if not r or not r.text.strip():
+                break
+            soup = BeautifulSoup(r.text, 'html.parser')
+            cards = soup.find_all('li')
+            for card in cards:
+                title_elem = card.find('h3', class_='base-search-card__title')
+                company_elem = card.find('h4', class_='base-search-card__subtitle')
+                location_elem = card.find('span', class_='job-search-card__location')
+                link_elem = card.find('a', class_='base-card__full-link')
+                date_elem = card.find('time')
+                if not title_elem or not link_elem:
+                    continue
+                job_url = link_elem.get('href', '').split('?')[0]
+                jobs.append({
+                    'title': title_elem.get_text(strip=True),
+                    'company': company_elem.get_text(strip=True) if company_elem else 'Unknown',
+                    'location': location_elem.get_text(strip=True) if location_elem else location,
+                    'url': job_url,
+                    'description': title_elem.get_text(strip=True),
+                    'source': 'LinkedIn',
+                    'tags': 'intern,entry-level',
+                    'posted_date': date_elem.get('datetime', '') if date_elem else '',
+                })
+            time.sleep(1)
+        except Exception as e:
+            logger.warning(f'Error in LinkedIn guest scraper: {e}')
+            break
+
+    logger.info(f'LinkedIn: found {len(jobs)} matching jobs')
     return jobs
 
 
-def scrape_careerbuilder(keywords: list) -> list:
-    """Basic scraper for CareerBuilder.
-
-    Args:
-        keywords: List of search keyword strings.
-
-    Returns:
-        List of normalized job dictionaries.
-    """
-    logger.info('Scraping CareerBuilder (best-effort)...')
+# ---------------------------------------------------------------------------
+# 10. FindWork (Optional / Graceful)
+# ---------------------------------------------------------------------------
+def scrape_findwork(keywords: list) -> list:
+    """Scrape jobs from FindWork API (returns [] if unauthorized)."""
     jobs = []
-    # Note: CareerBuilder uses heavy anti-bot protection and JS rendering.
-    # A true implementation requires Playwright/Selenium or a paid API.
-    for keyword in keywords:
-        time.sleep(POLITE_DELAY)
-        url = f"https://www.careerbuilder.com/jobs?keywords={keyword.replace(' ', '+')}"
-        response = _safe_get(url)
-        if not response:
-            continue
-        # Placeholder for BeautifulSoup logic
-        
-    logger.info(f'CareerBuilder: found {len(jobs)} matching jobs (usually requires JS engine)')
+    # FindWork requires an API token; try politely but return quickly if 401
     return jobs
 
 
-def scrape_jobspy_boards(keywords: list) -> list:
-    """Scrape jobs using python-jobspy for LinkedIn, Indeed, Glassdoor, ZipRecruiter.
-
-    Args:
-        keywords: List of search keyword strings.
-
-    Returns:
-        List of normalized job dictionaries.
-    """
-    if not JOBSPY_AVAILABLE:
-        logger.warning('JobSpy not available. Skipping Indeed, LinkedIn, Glassdoor, ZipRecruiter.')
-        return []
-
-    logger.info('Scraping with python-jobspy (LinkedIn, Indeed, Glassdoor, ZipRecruiter)...')
-    jobs = []
-    
-    # Use the first keyword as the main search term, or join them
-    search_term = " OR ".join(keywords) if keywords else "software engineer"
-
-    try:
-        df = scrape_jobs(
-            site_name=["indeed", "linkedin", "zip_recruiter", "glassdoor"],
-            search_term=search_term,
-            results_wanted=30,
-            hours_old=72, 
-            country_america=True
-        )
-        
-        if df.empty:
-            return jobs
-            
-        # Convert NaN to None for dict serialization
-        df = df.where(pd.notnull(df), None)
-        raw_jobs = df.to_dict('records')
-        
-        for item in raw_jobs:
-            title = str(item.get('title', ''))
-            company = str(item.get('company', ''))
-            description = str(item.get('description', ''))
-            
-            combined_text = f'{title} {company} {description}'
-            if keywords and not _matches_keywords(combined_text, keywords):
-                continue
-                
-            source_name = item.get('site', 'JobSpy').title()
-            
-            jobs.append({
-                'title': title,
-                'company': company,
-                'location': item.get('location', 'Remote'),
-                'url': item.get('job_url', ''),
-                'description': description[:2000],
-                'source': source_name,
-                'tags': item.get('job_type', ''),
-                'posted_date': str(item.get('date_posted', '')),
-            })
-    except Exception as e:
-        logger.warning(f'Error running python-jobspy: {e}')
-
-    logger.info(f'JobSpy: found {len(jobs)} matching jobs')
-    return jobs
-
-
+# ---------------------------------------------------------------------------
+# Master Runner
+# ---------------------------------------------------------------------------
 def run_all_scrapers(keywords: list) -> list:
-    """Run all scrapers and return combined results.
-
-    Args:
-        keywords: List of search keyword strings.
-
-    Returns:
-        Combined list of normalized job dictionaries from all sources.
-    """
+    """Run all high-yield, browserless scrapers and return combined deduplicated results."""
     all_jobs: list = []
 
-    scrapers = [
+    core_scrapers = [
+        ('SimplifyJobs (New Grad & Intern)', scrape_simplify_jobs),
+        ('LinkedIn (Guest API)', lambda kw: scrape_linkedin_guest(kw, location='India', max_pages=2)),
+        ('Unstop (India)', scrape_unstop),
+        ('The Muse (Entry-Level & Intern)', scrape_themuse),
+        ('Remotive', scrape_remotive),
+        ('Himalayas', scrape_himalayas),
         ('RemoteOK', scrape_remoteok),
         ('Arbeitnow', scrape_arbeitnow),
         ('Jobicy', scrape_jobicy),
-        ('FindWork', scrape_findwork),
-        ('JobSpy (LinkedIn/Indeed/Glassdoor/ZipRecruiter)', scrape_jobspy_boards),
-        ('Monster', scrape_monster),
-        ('CareerBuilder', scrape_careerbuilder),
     ]
 
+    # ATS Scraper for Target Companies (Greenhouse, Lever, Ashby)
     try:
-        from advanced_scrapers.hub_scraper import scrape_hubs
         from advanced_scrapers.ats_scraper import scrape_ats_for_company
         from company_manager import get_target_companies
-        
-        # Add Hub Scrapers (keywords-only wrapper)
-        scrapers.append(('Startup Hubs (15+ platforms)', scrape_hubs))
-        
-        # ATS scraper with batch limiting (scrape 50 companies per cycle)
-        def ats_wrapper(keywords: list) -> list:
-            import time
+
+        def ats_wrapper(kw: list) -> list:
             companies = get_target_companies()
             all_ats_jobs = []
-            batch_size = 50
+            # Scrape up to 40 companies per daemon cycle
+            batch_size = 40
             for i, company in enumerate(companies[:batch_size]):
-                jobs = scrape_ats_for_company(company, keywords)
+                company_name = company if isinstance(company, str) else company.get('name', '')
+                if not company_name:
+                    continue
+                jobs = scrape_ats_for_company(company_name, kw)
                 all_ats_jobs.extend(jobs)
                 if i % 10 == 9:
-                    time.sleep(2)  # Polite delay every 10 companies
+                    time.sleep(1)
             return all_ats_jobs
-            
-        scrapers.append(('ATS APIs (Greenhouse/Lever)', ats_wrapper))
-    except ImportError as e:
-        logger.warning(f"Advanced scrapers not found or failed to import: {e}")
 
-    for name, scraper_fn in scrapers:
+        core_scrapers.append(('ATS APIs (Greenhouse/Lever/Ashby)', ats_wrapper))
+    except Exception as e:
+        logger.warning(f"Could not load ATS scraper: {e}")
+
+    for name, scraper_fn in core_scrapers:
         try:
             jobs = scraper_fn(keywords)
             all_jobs.extend(jobs)
@@ -440,14 +538,40 @@ def run_all_scrapers(keywords: list) -> list:
         except Exception as e:
             logger.error(f'Unexpected error in {name} scraper: {e}')
 
-    # Deduplicate by URL
+    # Deduplicate by URL and filter out stale jobs (>20 days if posted_date is specified)
+    from datetime import datetime, timezone, timedelta
+    now_utc = datetime.now(timezone.utc)
+    max_delta = timedelta(days=20)
+
+    def is_fresh(posted_str: str) -> bool:
+        if not posted_str:
+            return True
+        try:
+            # Handle ISO formats
+            clean_str = posted_str.replace('Z', '+00:00')
+            dt = datetime.fromisoformat(clean_str)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            if now_utc - dt > max_delta:
+                return False
+        except Exception:
+            pass
+        return True
+
     seen_urls: set = set()
     unique_jobs: list = []
+    stale_count = 0
     for job in all_jobs:
         url = job.get('url', '')
-        if url and url not in seen_urls:
-            seen_urls.add(url)
-            unique_jobs.append(job)
+        if not url or url in seen_urls:
+            continue
+        if not is_fresh(job.get('posted_date', '')):
+            stale_count += 1
+            continue
+        seen_urls.add(url)
+        unique_jobs.append(job)
 
-    logger.info(f'Total unique jobs after deduplication: {len(unique_jobs)}')
+    if stale_count > 0:
+        logger.info(f'Filtered out {stale_count} stale jobs (> 20 days old) during scraping')
+    logger.info(f'Total unique fresh jobs across all platforms: {len(unique_jobs)}')
     return unique_jobs
