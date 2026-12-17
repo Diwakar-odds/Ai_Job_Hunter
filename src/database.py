@@ -107,14 +107,15 @@ class JobDatabase:
                     except sqlite3.OperationalError:
                         pass
 
-                # Auto-seed users from data/users_seed.json if users table is empty
-                cursor.execute('SELECT COUNT(*) as cnt FROM users')
-                if cursor.fetchone()['cnt'] == 0:
-                    seed_path = Path(__file__).parent.parent / 'data' / 'users_seed.json'
-                    if seed_path.exists():
-                        try:
-                            with open(seed_path, 'r', encoding='utf-8') as f:
-                                seed_users = json.load(f)
+                # Auto-seed users from data/users_seed.json if users table is empty,
+                # or backfill empty watchlist from seed when a user has no watchlist yet
+                seed_path = Path(__file__).parent.parent / 'data' / 'users_seed.json'
+                if seed_path.exists():
+                    try:
+                        with open(seed_path, 'r', encoding='utf-8') as f:
+                            seed_users = json.load(f)
+                        cursor.execute('SELECT COUNT(*) as cnt FROM users')
+                        if cursor.fetchone()['cnt'] == 0:
                             for u in seed_users:
                                 cursor.execute('''
                                     INSERT INTO users (chat_id, name, branch, year, skills, job_type, industries, locations, expected_salary, watchlist)
@@ -132,8 +133,20 @@ class JobDatabase:
                                     json.dumps(u.get('watchlist', []))
                                 ))
                             logger.info(f'Auto-seeded {len(seed_users)} users from users_seed.json')
-                        except Exception as se:
-                            logger.warning(f'Could not auto-seed users: {se}')
+                        else:
+                            for u in seed_users:
+                                seed_wl = u.get('watchlist', [])
+                                if not seed_wl:
+                                    continue
+                                cursor.execute('SELECT watchlist FROM users WHERE chat_id = ?', (u.get('chat_id'),))
+                                row = cursor.fetchone()
+                                if row and (not row['watchlist'] or row['watchlist'].strip() in ('[]', 'null', '')):
+                                    cursor.execute(
+                                        'UPDATE users SET watchlist = ? WHERE chat_id = ?',
+                                        (json.dumps(seed_wl), u.get('chat_id'))
+                                    )
+                    except Exception as se:
+                        logger.warning(f'Could not auto-seed users: {se}')
 
                 conn.commit()
                 logger.info('Database tables initialized.')

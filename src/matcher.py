@@ -667,3 +667,87 @@ class JobMatcher:
             f'JobMatcher: {len(scored_jobs)}/{len(jobs)} jobs passed min_score={min_score}%'
         )
         return scored_jobs
+
+
+_NON_CS_GOVT_PATTERN = re.compile(
+    r'\b(civil|mechanical|electronics|electrical|metallurgy|mining|chemical|textile|agriculture|veterinary|nursing|pharmacist|mbbs|iti|trade apprentice)\b',
+    re.IGNORECASE,
+)
+_CS_GOVT_PATTERN = re.compile(
+    r'\b(computer|cse|cs/it|cs|it|software|full stack|fullstack|data engineer|data scientist|ai|ml|machine learning|developer|programmer|mca|bca|scientist|information technology)\b',
+    re.IGNORECASE,
+)
+
+
+def match_alert_keywords(job: dict, alert_keywords: list[str], branch: str = '') -> Optional[str]:
+    """Check if a job matches any company name or custom alert keyword in user's watchlist.
+
+    Applies word-boundary matching and rejects purely unrelated Govt engineering branches
+    (e.g., Civil/Mechanical/Electrical/Electronics-only) for Computer Science / IT candidates.
+    """
+    if not alert_keywords:
+        return None
+
+    company = (job.get('company') or '').lower()
+    title = (job.get('title') or '').lower()
+    tags = (job.get('tags') or '').lower()
+    desc = (job.get('description') or '').lower()
+    haystack = f'{company} {title} {tags} {desc}'
+
+    # Guard against unrelated core/medical Govt jobs leaking via broad keywords
+    branch_l = (branch or '').lower()
+    user_is_cs = any(k in branch_l for k in ('cs', 'cse', 'computer', 'it', 'software', 'ai', 'ml'))
+    if user_is_cs:
+        title_tags_desc = f'{title} {tags} {desc}'
+        has_non_cs = bool(_NON_CS_GOVT_PATTERN.search(title_tags_desc))
+        has_cs = bool(_CS_GOVT_PATTERN.search(title_tags_desc))
+        # Also skip Diploma-only / Trade-only Govt postings for B.Tech CSE candidates
+        is_diploma_only = 'diploma' in tags and 'b.tech' not in tags and 'b.e' not in tags and 'mca' not in tags and not has_cs
+        if (has_non_cs and not has_cs) or is_diploma_only:
+            return None
+
+    for kw in alert_keywords:
+        clean_kw = (kw or '').strip().lower()
+        if not clean_kw:
+            continue
+        pattern = re.compile(rf'\b{re.escape(clean_kw)}\b', re.IGNORECASE)
+        if pattern.search(haystack):
+            return kw.strip()
+    return None
+
+
+def apply_watchlist_boost(
+    candidate_jobs: list,
+    matched_jobs: list,
+    watchlist: list[str],
+    branch: str = '',
+) -> list:
+    """Promote jobs matching user's dream companies or alert keywords to top priority."""
+    if not watchlist:
+        return matched_jobs
+
+    matched_urls = {j.get('url') for j in matched_jobs if j.get('url')}
+    boosted: list = []
+
+    for job in candidate_jobs:
+        hit = match_alert_keywords(job, watchlist, branch=branch)
+        if not hit:
+            continue
+        url = job.get('url')
+        if url and url in matched_urls:
+            for existing in matched_jobs:
+                if existing.get('url') == url:
+                    existing['match_score'] = max(existing.get('match_score', 0), 95.0)
+                    prev = existing.get('skills_matched', '')
+                    badge = f'🔔 Keyword Alert: {hit}'
+                    if badge not in prev:
+                        existing['skills_matched'] = f'{badge} | {prev}' if prev else badge
+            continue
+        job_copy = dict(job)
+        job_copy['match_score'] = 95.0
+        job_copy['skills_matched'] = f'🔔 Alert Match: {hit}'
+        boosted.append(job_copy)
+        if url:
+            matched_urls.add(url)
+
+    return boosted + matched_jobs

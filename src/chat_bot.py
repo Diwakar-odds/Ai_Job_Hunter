@@ -37,7 +37,7 @@ from telegram.ext import (
 
 from advanced_scrapers.ats_scraper import scrape_ats_for_company
 from database import JobDatabase
-from matcher import JobMatcher
+from matcher import JobMatcher, apply_watchlist_boost, match_alert_keywords
 
 # Setup logging
 logging.basicConfig(
@@ -854,13 +854,13 @@ async def watch_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         watchlist = db.get_user_watchlist(chat_id)
         if not watchlist:
             await update.message.reply_text(
-                "Usage: `/watch <Company Name>`\nExample: `/watch Google, Microsoft, Atlassian`",
+                "Usage: `/watch <Company or Keyword>`\nExample: `/watch Google, BARC, ISRO, DRDO, BHEL, NICSI, AI Intern`",
                 parse_mode='Markdown'
             )
         else:
             await update.message.reply_text(
-                f"🏢 **Your Current Watchlist:** {', '.join(watchlist)}\n\n"
-                "Add more: `/watch <Company Name>`",
+                f"🔔 **Your Active Watchlist & Alert Keywords:** {', '.join(watchlist)}\n\n"
+                "Add more: `/watch <Company or Keyword>`",
                 parse_mode='Markdown'
             )
         return
@@ -873,9 +873,9 @@ async def watch_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     updated_watchlist = db.get_user_watchlist(chat_id)
     await update.message.reply_text(
-        f"✅ Added to your dream watchlist!\n\n"
-        f"🏢 **Active Watchlist:** {', '.join(updated_watchlist)}\n\n"
-        "You'll get priority alerts when these companies have openings!",
+        f"✅ Added to your priority alert watchlist!\n\n"
+        f"🔔 **Active Keywords & Companies:** {', '.join(updated_watchlist)}\n\n"
+        "Whenever a new job or Govt/PSU notification matches these, you'll get a priority alert!",
         parse_mode='Markdown'
     )
 
@@ -1120,13 +1120,8 @@ async def run_hunt(
     min_score = 60.0 if filter_mode == "top" else (35.0 if search_query else 40.0)
     matched = matcher.filter_jobs(candidate_jobs, min_score=min_score)
 
-    watchlist = [w.lower() for w in user.get('watchlist', [])]
-    # Priority boost for Dream Company Watchlist
-    for job in candidate_jobs:
-        if any(w in job.get('company', '').lower() for w in watchlist) and job not in matched:
-            job['match_score'] = 99.0
-            job['skills_matched'] = '⭐ Dream Company Watchlist'
-            matched.insert(0, job)
+    watchlist = user.get('watchlist', [])
+    matched = apply_watchlist_boost(candidate_jobs, matched, watchlist, branch=user.get('branch', ''))
 
     is_repeat = False
     # 2. Fallback: if user already saw all fresh matches, show top recent fresh matches
@@ -1134,6 +1129,7 @@ async def run_hunt(
         all_fresh = db.get_fresh_jobs(max_age_days=20, limit=5000)
         candidate_fresh = [j for j in all_fresh if matches_criteria(j)]
         matched = matcher.filter_jobs(candidate_fresh, min_score=min_score)
+        matched = apply_watchlist_boost(candidate_fresh, matched, watchlist, branch=user.get('branch', ''))
         is_repeat = True
 
     if not matched:
@@ -1180,8 +1176,8 @@ async def run_hunt(
 
     top_jobs = matched[:10]
     for job in top_jobs:
-        is_wl = any(w in job.get('company', '').lower() for w in watchlist)
-        wl_badge = " ⭐ **Dream Company!**" if is_wl else ""
+        is_wl = bool(match_alert_keywords(job, watchlist, branch=user.get('branch', '')))
+        wl_badge = " ⭐ **Priority Alert!**" if is_wl else ""
         keyboard = build_job_action_keyboard(job['url'], job['title'], job.get('company', ''), job_id=job.get('id', 0))
         matched_str = f"✨ **Skills:** {job.get('skills_matched')}\n" if job.get('skills_matched') else ""
 

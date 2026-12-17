@@ -478,7 +478,106 @@ def scrape_linkedin_guest(keywords: list, location: str = 'India', max_pages: in
 
 
 # ---------------------------------------------------------------------------
-# 10. FindWork (Optional / Graceful)
+# 10. Indian Govt & PSU Tech Jobs (FreeJobAlert + IndGovtJobs RSS)
+# ---------------------------------------------------------------------------
+_GOVT_CS_PATTERN = re.compile(
+    r'\b(computer|cs/it|cs|cse|software|full stack|fullstack|data engineer|data scientist|ai|ml|machine learning|artificial intelligence|cyber|cloud|devops|python|java|developer|programmer|it officer|it support|application support|scientist|mca|bca|barc|bhel|isro|drdo|meity|nicsi|nic|cdac|c-dac|afcat|cds)\b',
+    re.IGNORECASE,
+)
+_GOVT_TECH_PATTERN = re.compile(
+    r'\b(b\.tech|b\.e|engineer trainee|executive trainee|graduate apprentice|project engineer|project associate|trainee engineer|internship|bel|ntpc|pgcil|iocl|ongc|aai|sebi|ibps)\b',
+    re.IGNORECASE,
+)
+_GOVT_EXCLUDE_PATTERN = re.compile(
+    r'\b(mbbs|medical officer|staff nurse|nursing|pharmacist|ayurved|dental|radiographer|anm|gnm|cook|driver|peon|watchman|attendant|sweeper|plumber|welder|carpenter|fitter|wireman|machinist|turner|fireman|iti|trade apprentice|stenographer|civil|mechanical|electrical|electronics|mining|metallurgy|horticulture|veterinary)\b',
+    re.IGNORECASE,
+)
+
+
+def _is_relevant_govt_tech(text: str) -> bool:
+    has_cs = bool(_GOVT_CS_PATTERN.search(text))
+    if not (has_cs or _GOVT_TECH_PATTERN.search(text)):
+        return False
+    if _GOVT_EXCLUDE_PATTERN.search(text) and not has_cs:
+        return False
+    return True
+
+
+def scrape_govt_psu_jobs(keywords: list) -> list:
+    """Scrape Indian Govt, PSU, Research Lab, and Defence tech/engineering openings."""
+    import xml.etree.ElementTree as ET
+    jobs: list = []
+    seen_urls: set = set()
+
+    # 1. FreeJobAlert Engineering / Tech Table
+    fja_url = 'https://www.freejobalert.com/engineering-jobs/'
+    resp = _safe_get(fja_url)
+    if resp:
+        try:
+            soup = BeautifulSoup(resp.text, 'html.parser')
+            for tr in soup.select('table tr'):
+                cols = [td.get_text(' ', strip=True) for td in tr.find_all(['td', 'th'])]
+                if len(cols) < 6 or cols[0].lower() == 'post date':
+                    continue
+                post_date, board, post_name, qual, advt_no, last_date = cols[:6]
+                a = tr.find('a', href=True)
+                url = a['href'] if a else fja_url
+                combined = f'{board} {post_name} {qual}'
+                if not _is_relevant_govt_tech(combined) or url in seen_urls:
+                    continue
+                seen_urls.add(url)
+                desc = (
+                    f"Qualification: {qual} | Last Date: {last_date} | "
+                    f"Advt: {advt_no} | Posted: {post_date} | Govt/PSU Engineering & IT Recruitment."
+                )
+                jobs.append({
+                    'title': f"{post_name} ({board})",
+                    'company': f"{board} (Govt/PSU)",
+                    'location': 'India',
+                    'url': url,
+                    'description': desc,
+                    'source': 'FreeJobAlert (Govt/PSU)',
+                    'tags': f"govt, psu, india, {qual.lower()}",
+                    'posted_date': '',
+                })
+        except Exception as e:
+            logger.warning(f'Error parsing FreeJobAlert engineering jobs: {e}')
+
+    # 2. IndGovtJobs RSS Feed
+    rss_url = 'https://www.indgovtjobs.in/feeds/posts/default?alt=rss'
+    rss_resp = _safe_get(rss_url)
+    if rss_resp:
+        try:
+            root = ET.fromstring(rss_resp.text)
+            for item in root.findall('.//item')[:60]:
+                title = (item.findtext('title') or '').strip()
+                link = (item.findtext('link') or '').strip()
+                raw_desc = item.findtext('description') or ''
+                clean_desc = BeautifulSoup(raw_desc, 'html.parser').get_text(' ', strip=True)
+                if not link or link in seen_urls:
+                    continue
+                if not _is_relevant_govt_tech(f'{title} {clean_desc[:400]}'):
+                    continue
+                seen_urls.add(link)
+                jobs.append({
+                    'title': title,
+                    'company': 'Govt of India / PSU',
+                    'location': 'India',
+                    'url': link,
+                    'description': clean_desc[:400],
+                    'source': 'IndGovtJobs (Govt/PSU)',
+                    'tags': 'govt, psu, india, sarkari, engineering, it',
+                    'posted_date': '',
+                })
+        except Exception as e:
+            logger.warning(f'Error parsing IndGovtJobs RSS: {e}')
+
+    logger.info(f'Govt/PSU scrapers found {len(jobs)} relevant tech/engineering postings')
+    return jobs
+
+
+# ---------------------------------------------------------------------------
+# 11. FindWork (Optional / Graceful)
 # ---------------------------------------------------------------------------
 def scrape_findwork(keywords: list) -> list:
     """Scrape jobs from FindWork API (returns [] if unauthorized)."""
@@ -492,9 +591,11 @@ def scrape_findwork(keywords: list) -> list:
 # ---------------------------------------------------------------------------
 def run_all_scrapers(keywords: list) -> list:
     """Run all high-yield, browserless scrapers and return combined deduplicated results."""
+    import concurrent.futures
     all_jobs: list = []
 
     core_scrapers = [
+        ('Govt & PSU India (FreeJobAlert/IndGovtJobs)', scrape_govt_psu_jobs),
         ('SimplifyJobs (New Grad & Intern)', scrape_simplify_jobs),
         ('LinkedIn (Guest API)', lambda kw: scrape_linkedin_guest(kw, location='India', max_pages=2)),
         ('Unstop (India)', scrape_unstop),
@@ -513,17 +614,19 @@ def run_all_scrapers(keywords: list) -> list:
 
         def ats_wrapper(kw: list) -> list:
             companies = get_target_companies()
+            names = [
+                (c if isinstance(c, str) else c.get('name', ''))
+                for c in companies
+            ]
+            names = [n for n in names if n]
             all_ats_jobs = []
-            # Scrape up to 40 companies per daemon cycle
-            batch_size = 40
-            for i, company in enumerate(companies[:batch_size]):
-                company_name = company if isinstance(company, str) else company.get('name', '')
-                if not company_name:
-                    continue
-                jobs = scrape_ats_for_company(company_name, kw)
-                all_ats_jobs.extend(jobs)
-                if i % 10 == 9:
-                    time.sleep(1)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=20) as executor:
+                futures = [executor.submit(scrape_ats_for_company, name, kw) for name in names]
+                for fut in concurrent.futures.as_completed(futures):
+                    try:
+                        all_ats_jobs.extend(fut.result())
+                    except Exception:
+                        pass
             return all_ats_jobs
 
         core_scrapers.append(('ATS APIs (Greenhouse/Lever/Ashby)', ats_wrapper))

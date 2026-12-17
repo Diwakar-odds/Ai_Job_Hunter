@@ -196,7 +196,7 @@ def run() -> None:
 
 def notify_users_of_new_jobs(db, config) -> None:
     """Find and notify users about new jobs matching their profile with per-user tracking."""
-    from matcher import JobMatcher
+    from matcher import JobMatcher, apply_watchlist_boost, match_alert_keywords
     import requests
     bot_token = config['telegram'].get('bot_token', '')
     if not bot_token or bot_token == "YOUR_TELEGRAM_BOT_TOKEN_HERE":
@@ -236,15 +236,9 @@ def notify_users_of_new_jobs(db, config) -> None:
             branch=user.get('branch', ''),
         )
 
-        watchlist = [w.lower() for w in user.get('watchlist', [])]
+        watchlist = user.get('watchlist', [])
         matched_jobs = matcher.filter_jobs(unsent_jobs, min_score=45.0)
-
-        # Priority boost for Dream Company Watchlist
-        for job in unsent_jobs:
-            if any(w in job.get('company', '').lower() for w in watchlist) and job not in matched_jobs:
-                job['match_score'] = 99.0
-                job['skills_matched'] = '⭐ Dream Company Watchlist'
-                matched_jobs.insert(0, job)
+        matched_jobs = apply_watchlist_boost(unsent_jobs, matched_jobs, watchlist, branch=user.get('branch', ''))
 
         if matched_jobs:
             top_jobs = matched_jobs[:10]
@@ -263,8 +257,8 @@ def notify_users_of_new_jobs(db, config) -> None:
             import html as _html
 
             for job in top_jobs:
-                is_wl = any(w in job.get('company', '').lower() for w in watchlist)
-                wl_badge = " ⭐ *Dream Company!*" if is_wl else ""
+                is_wl = bool(match_alert_keywords(job, watchlist, branch=user.get('branch', '')))
+                wl_badge = " ⭐ *Priority Alert!*" if is_wl else ""
                 matched_str = f"✨ *Skills:* {job.get('skills_matched')}\n" if job.get('skills_matched') else ""
 
                 # Clean description snippet
@@ -397,22 +391,18 @@ def run_user_hunt(chat_id: str) -> None:
         )
 
         # 1. Fetch fresh jobs (<20 days old) that have NOT been shown to this user yet
+        from matcher import apply_watchlist_boost, match_alert_keywords
         candidate_jobs = db.get_unsent_jobs_for_user(chat_id, max_age_days=20, limit=5000)
-        watchlist = [w.lower() for w in user.get('watchlist', [])]
+        watchlist = user.get('watchlist', [])
         matched_jobs = matcher.filter_jobs(candidate_jobs, min_score=45.0)
-
-        # Priority boost for Dream Company Watchlist
-        for job in candidate_jobs:
-            if any(w in job.get('company', '').lower() for w in watchlist) and job not in matched_jobs:
-                job['match_score'] = 99.0
-                job['skills_matched'] = '⭐ Dream Company Watchlist'
-                matched_jobs.insert(0, job)
+        matched_jobs = apply_watchlist_boost(candidate_jobs, matched_jobs, watchlist, branch=user.get('branch', ''))
 
         # 2. Fallback: if all fresh matches have already been sent, show top recent fresh jobs
         is_repeat = False
         if not matched_jobs:
             fresh_jobs = db.get_fresh_jobs(max_age_days=20, limit=5000)
             matched_jobs = matcher.filter_jobs(fresh_jobs, min_score=45.0)
+            matched_jobs = apply_watchlist_boost(fresh_jobs, matched_jobs, watchlist, branch=user.get('branch', ''))
             is_repeat = True
 
         if not matched_jobs:
@@ -436,8 +426,8 @@ def run_user_hunt(chat_id: str) -> None:
             })
 
             for job in top_jobs:
-                is_wl = any(w in job.get('company', '').lower() for w in watchlist)
-                wl_badge = " ⭐ *Dream Company!*" if is_wl else ""
+                is_wl = bool(match_alert_keywords(job, watchlist, branch=user.get('branch', '')))
+                wl_badge = " ⭐ *Priority Alert!*" if is_wl else ""
                 matched_str = f"✨ Skills: {job.get('skills_matched')}\n" if job.get('skills_matched') else ""
                 import re as _re
                 import html as _html

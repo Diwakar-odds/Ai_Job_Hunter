@@ -71,7 +71,33 @@
             "Hyderabad"
         ],
         "expected_salary": "\u20b915k - 30k/mo",
-        "watchlist": []
+        "watchlist": [
+            "Google",
+            "Microsoft",
+            "Amazon",
+            "Visa",
+            "Mastercard",
+            "Stripe",
+            "Rubrik",
+            "BARC",
+            "BHEL",
+            "DRDO",
+            "ISRO",
+            "NICSI",
+            "MeitY",
+            "CDAC",
+            "C-DAC",
+            "BEL",
+            "NTPC",
+            "PGCIL",
+            "IOCL",
+            "ONGC",
+            "AFCAT",
+            "UPSC CDS",
+            "Scientist B",
+            "Graduate Apprentice",
+            "Engineer Trainee"
+        ]
     },
     {
         "chat_id": "7446996660",
